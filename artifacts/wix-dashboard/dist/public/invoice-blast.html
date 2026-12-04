@@ -149,7 +149,7 @@
           <textarea id="senderEmails" placeholder="billing@acme.example&#10;accounts@globex.example&#10;support@{name}.example&#10;&#10;# placeholders: {name} {email} {amount} {n}&#10;# leave empty to use the Wix site default" style="min-height:80px;font-size:.82rem"></textarea>
         </div>
       </div>
-      <div class="hint">Both pools support <code>{name}</code> <code>{email}</code> <code>{amount}</code> <code>{n}</code>. A random line is picked per recipient. Empty = use the Wix site's default business profile.</div>
+      <div class="hint">All text pools support <code>{name}</code> <code>{email}</code> <code>{amount}</code> <code>{n}</code> placeholders AND <code>#R5#</code> (5 random alphanumeric chars) / <code>#N6#</code> (6 random digits) randomization tags — e.g. <code>Acme Billing #R4#</code> → <code>Acme Billing a7x2q</code>. A random line is picked per recipient. Empty = use the Wix site's default business profile.</div>
     </div>
 
     <div class="card">
@@ -160,12 +160,23 @@
         <div><label>Retries</label><input id="retryCount" type="number" value="3" min="0"></div>
         <div><label>Randomize issue date (days back)</label><input id="randomizeIssueDays" type="number" value="0" min="0"></div>
       </div>
-      <div class="note">Each recipient: contact resolved → invoice created (DRAFT) → published → emailed. Contact/create/send each retry independently on transient proxy failures. Proxies &amp; browser fingerprints rotate per request (inherited from the app).</div>
+      <div class="row r2" style="margin-top:12px">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:.88rem;color:var(--txt)"><input type="checkbox" id="dryRun" style="width:auto"> Dry run <span style="color:var(--mut);font-weight:400">(preview per-recipient customization — no Wix calls, no emails sent)</span></label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:.88rem;color:var(--txt)"><input type="checkbox" id="markSubscribed" style="width:auto" checked> Mark contacts as subscribed <span style="color:var(--mut);font-weight:400">(subscribe before send — critical for inbox deliverability; Wix silently suppresses emails to non-subscribed contacts)</span></label>
+      </div>
+      <div class="note">Each recipient: contact resolved → (subscribed if checked) → invoice created (DRAFT) → published → emailed. Contact/create/send each retry independently on transient proxy failures. Proxies &amp; browser fingerprints rotate per request (inherited from the app). Duplicates are auto-skipped; jitter auto-increases to 3s for blasts &gt;500 recipients.</div>
     </div>
 
     <div class="card">
-      <button class="send" id="sendBtn" onclick="runBlast()">Send blast →</button>
+      <div style="display:flex;gap:10px;align-items:center">
+        <button class="send" id="sendBtn" onclick="runBlast()">Send blast →</button>
+        <button class="send danger hide" id="stopBtn" onclick="stopBlast()" style="width:auto;padding:12px 18px">■ Stop</button>
+      </div>
       <div class="status" id="status"></div>
+      <div id="liveProgress" class="hide" style="margin:12px 0">
+        <div class="summary" id="liveSummary"></div>
+        <div id="eventLog" style="background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;max-height:200px;overflow-y:auto;margin-top:8px"></div>
+      </div>
       <div id="results" class="hide">
         <div class="summary" id="summary"></div>
         <div class="scroll"><table id="tbl"><thead><tr>
@@ -255,6 +266,7 @@ async function runBlast(){
   if(!valid.length){ status.innerHTML='<span style="color:var(--bad)">Add at least one recipient (one email per line).</span>'; return; }
   const mode = amtMode();
   const pool = id => $(id).value.split(/\n/).map(s=>s.trim()).filter(s=>s && !s.startsWith('#'));
+  const isDryRun = $('dryRun').checked;
   const body = {
     apiKeyId: kid, siteId: sid,
     currency: $('currency').value,
@@ -266,6 +278,8 @@ async function runBlast(){
     jitterMs: Number($('jitterMs').value)||0,
     retryCount: Number($('retryCount').value)||2,
     randomizeIssueDays: Number($('randomizeIssueDays').value)||0,
+    dryRun: isDryRun,
+    markSubscribed: $('markSubscribed').checked,
     recipients: valid.map(r=>({email:r.email, firstName:r.firstName, lastName:r.lastName, amount:r.amount, description:r.description})),
     descriptions: pool('descriptions'),
     notesPool: pool('notesPool'),
@@ -275,21 +289,76 @@ async function runBlast(){
   if(mode==='fixed') body.amount = Number($('amount').value);
   else if(mode==='range'){ body.amountMin=Number($('amountMin').value); body.amountMax=Number($('amountMax').value); }
 
-  btn.disabled=true; btn.classList.add('danger'); btn.textContent='Sending… do not close';
+  btn.disabled=true; btn.classList.add('danger'); btn.textContent = isDryRun ? 'Dry-running…' : 'Sending… do not close';
+  $('stopBtn').classList.remove('hide');
   $('results').classList.add('hide');
+  $('liveProgress').classList.remove('hide');
   const t0=Date.now();
-  const tick=setInterval(()=>{ status.innerHTML='<span class="spinner"></span>Sending '+(body.recipients.length)+' invoices… '+Math.round((Date.now()-t0)/1000)+'s elapsed'; },500);
+  // Live progress poller — fetches /api/invoices/blast/status every 2s and renders the
+  // running tally + event log. Falls back gracefully if the endpoint is unavailable.
+  let lastEventCount = 0;
+  const pollTick = setInterval(async ()=>{
+    try{
+      const p = await api('GET','/api/invoices/blast/status');
+      if(p && p.running){
+        const elapsed = Math.round((Date.now()-t0)/1000);
+        const pct = p.total>0 ? Math.round((p.processed/p.total)*100) : 0;
+        $('liveSummary').innerHTML = `
+          <div class="pill"><b>${p.processed}/${p.total}</b><span>${pct}% done</span></div>
+          <div class="pill"><b style="color:var(--ok)">${p.sent}</b><span>emailed</span></div>
+          <div class="pill"><b style="color:var(--bad)">${p.failed}</b><span>failed</span></div>
+          <div class="pill"><b>${elapsed}s</b><span>elapsed</span></div>`;
+        const evs = p.events||[];
+        if(evs.length > lastEventCount){
+          const newEvs = evs.slice(lastEventCount);
+          const log = $('eventLog');
+          const colors = {info:'var(--mut)', success:'var(--ok)', warn:'var(--warn)', error:'var(--bad)'};
+          newEvs.forEach(e=>{
+            const line = document.createElement('div');
+            line.style.color = colors[e.level]||'var(--txt)';
+            line.textContent = `[${e.ts.slice(11,19)}] ${e.message}`;
+            log.appendChild(line);
+          });
+          log.scrollTop = log.scrollHeight;
+          lastEventCount = evs.length;
+        }
+      }
+    }catch{}
+  }, 2000);
   try{
     const d = await api('POST','/api/invoices/blast', body);
-    clearInterval(tick);
+    clearInterval(pollTick);
+    // Final poll to get the complete event log
+    try{ const fp = await api('GET','/api/invoices/blast/status');
+      if(fp && fp.events){
+        const log = $('eventLog');
+        const colors = {info:'var(--mut)', success:'var(--ok)', warn:'var(--warn)', error:'var(--bad)'};
+        fp.events.slice(lastEventCount).forEach(e=>{
+          const line = document.createElement('div');
+          line.style.color = colors[e.level]||'var(--txt)';
+          line.textContent = `[${e.ts.slice(11,19)}] ${e.message}`;
+          log.appendChild(line);
+        });
+        log.scrollTop = log.scrollHeight;
+      }
+    }catch{}
     renderResults(d, recs);
-    status.innerHTML = 'Done in '+Math.round((Date.now()-t0)/1000)+'s.';
+    const dupMsg = d.duplicates ? ` (${d.duplicates} duplicate(s) skipped)` : '';
+    status.innerHTML = (isDryRun ? 'Dry run complete' : (d.stopped ? 'Stopped' : (d.sent+' sent, '+d.failed+' failed'))) + ' in '+Math.round((Date.now()-t0)/1000)+'s' + dupMsg;
   }catch(e){
-    clearInterval(tick);
+    clearInterval(pollTick);
     status.innerHTML='<span style="color:var(--bad)">Request failed: '+(e.message||e)+' — the server may still be processing (large blasts can take minutes).</span>';
   }finally{
     btn.disabled=false; btn.classList.remove('danger'); btn.textContent='Send blast →';
+    $('stopBtn').classList.add('hide');
   }
+}
+
+async function stopBlast(){
+  try{
+    const r = await api('POST','/api/invoices/blast/stop');
+    $('status').innerHTML = '<span style="color:var(--warn)">'+(r.message||'Stop requested')+' — halting at the next recipient boundary…</span>';
+  }catch(e){ $('status').innerHTML='<span style="color:var(--bad)">Stop failed: '+(e.message||e)+'</span>'; }
 }
 
 function renderResults(d, parsed){
@@ -299,14 +368,16 @@ function renderResults(d, parsed){
   $('summary').innerHTML = `
     <div class="pill"><b>${total}</b><span>recipients</span></div>
     <div class="pill"><b style="color:var(--ok)">${sent}</b><span>emailed</span></div>
-    <div class="pill"><b style="color:var(--bad)">${failed}</b><span>failed</span></div>`;
+    <div class="pill"><b style="color:var(--bad)">${failed}</b><span>failed</span></div>
+    ${d.duplicates?`<div class="pill"><b style="color:var(--warn)">${d.duplicates}</b><span>duplicates skipped</span></div>`:''}
+    ${d.stopped?'<div class="pill"><b style="color:var(--warn)">STOPPED</b><span>halted early</span></div>':''}`;
   const tbody=$('tbody');
   tbody.innerHTML='';
   const invalid = parsed.filter(r=>r.invalid);
   const cell = v => { const s = v==null?'':String(v); return `<td title="${s.replace(/"/g,'&quot;')}">${s.slice(0,30)}</td>`; };
   results.sort((a,b)=>a.n-b.n).forEach(r=>{
     const tr=document.createElement('tr');
-    const tag = r.emailSent ? '<span class="tag ok">SENT</span>' : (r.ok?'<span class="tag warn">CREATED no email</span>':'<span class="tag bad">FAILED</span>');
+    const tag = r.dryRun ? '<span class="tag warn">DRY RUN</span>' : (r.emailSent ? '<span class="tag ok">SENT</span>' : (r.ok?'<span class="tag warn">CREATED no email</span>':'<span class="tag bad">FAILED</span>'));
     const dropped = r.customizationDropped ? ` <span class="tag warn" title="Wix rejected: ${((r.droppedFields||[]).join(', '))} — invoice sent without them">dropped</span>` : '';
     const ref = (r.referenceNumber||r.invoiceNumber||'');
     const sender = r.senderName ? `${r.senderName}${r.senderEmail?` &lt;${r.senderEmail}&gt;`:''}` : (r.senderEmail||'');

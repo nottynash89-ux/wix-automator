@@ -150679,7 +150679,8 @@ router7.post("/invoices/blast", async (req, res) => {
     concurrency = 3, jitterMs = 400, retryCount = 2, randomizeIssueDays = 0,
     title, itemDescription, itemDescriptions = [], notes, notesPool = [],
     quantity = 1, referencePrefix = "INV-", metadata,
-    senderName, senderNames = [], senderEmail, senderEmails = []
+    senderName, senderNames = [], senderEmail, senderEmails = [],
+    dryRun = false, markSubscribed = false
   } = req.body || {};
   if (!apiKeyId || !siteId || !Array.isArray(recipients) || !recipients.length) {
     res.status(400).json({ success: false, message: "apiKeyId, siteId and a non-empty recipients[] are required" });
@@ -150699,17 +150700,77 @@ router7.post("/invoices/blast", async (req, res) => {
   // SENDER EMAIL pool (businessDetails.email — shown in email as "contact <email>").
   const senderEmailArr = senderEmails && senderEmails.length ? senderEmails : (senderEmail ? [senderEmail] : []);
   const randAmt = () => parseFloat((Math.random() * (Number(amountMax) - Number(amountMin)) + Number(amountMin)).toFixed(2));
-  const fill = (tpl, ctx) => tpl.replace(/\{(\w+)\}/g, (_, kk) => ctx[kk] != null ? String(ctx[kk]) : "");
+  // fill() expands BOTH {placeholder} tags AND #R<n>#/#N<n># randomization tags (ported
+  // from the RSVP Events automation). #R5# = 5 random alphanumeric chars; #N6# = 6 random
+  // digits. This lets you make each sender name / title / product unique per recipient
+  // (e.g. "Acme Billing #R4#" → "Acme Billing a7x2q") to avoid bulk-send fingerprinting.
+  const expandRandTags = (tpl) => {
+    if (!tpl) return tpl;
+    const ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let out = tpl.replace(/#R([1-9])#/gi, (_, n) => {
+      const len = parseInt(n, 10);
+      return Array.from({ length: len }, () => ALNUM[Math.floor(Math.random() * ALNUM.length)]).join("");
+    });
+    out = out.replace(/#N([1-9])#/gi, (_, n) => {
+      const len = parseInt(n, 10);
+      const min = len === 1 ? 0 : Math.pow(10, len - 1);
+      const max = Math.pow(10, len) - 1;
+      return String(Math.floor(Math.random() * (max - min + 1)) + min).padStart(len, "0");
+    });
+    return out;
+  };
+  const fill = (tpl, ctx) => expandRandTags(String(tpl).replace(/\{(\w+)\}/g, (_, kk) => ctx[kk] != null ? String(ctx[kk]) : ""));
   const pickRandom = (arr) => arr[Math.floor(Math.random() * arr.length)];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Deduplicate recipients by email (case-insensitive) — ported from the RSVP automation.
+  // Duplicate emails in a blast waste Wix quota and can trigger spam filters.
+  const seenEmails = new Set();
+  const dedupedRecipients = [];
+  let dupCount = 0;
+  for (const r of recipients) {
+    const k = String(r?.email || "").trim().toLowerCase();
+    if (!k || seenEmails.has(k)) { dupCount++; continue; }
+    seenEmails.add(k);
+    dedupedRecipients.push(r);
+  }
+  // Auto-increase jitter for large blasts (ported from RSVP automation). Wix silently
+  // throttles bursts; a minimum 3s spread avoids triggering that for runs >500 recipients.
+  let effectiveJitter = jitterMs;
+  if (jitterMs > 0 && dedupedRecipients.length > 500 && effectiveJitter < 3000) {
+    effectiveJitter = 3000;
+  }
+  // Stop flag + live progress state (ported from RSVP automation). Allows the UI to
+  // abort a long-running blast and to poll /api/invoices/blast/status for real-time
+  // progress instead of blocking on the single POST response.
+  _invoiceBlastStopRequested = false;
+  const isStopRequested = () => _invoiceBlastStopRequested;
+  const blastProgress = {
+    running: true,
+    dryRun: !!dryRun,
+    total: dedupedRecipients.length,
+    processed: 0,
+    sent: 0,
+    failed: 0,
+    duplicates: dupCount,
+    startedAt: new Date().toISOString(),
+    events: [],
+    results: []
+  };
+  _invoiceBlastProgress = blastProgress;
+  const pushBlastEvent = (level, message) => {
+    blastProgress.events.push({ ts: new Date().toISOString(), level, message });
+    if (blastProgress.events.length > 200) blastProgress.events.splice(0, blastProgress.events.length - 200);
+  };
+  pushBlastEvent("info", `Invoice blast started${dryRun ? " (DRY RUN — no Wix calls)" : ""}: ${dedupedRecipients.length} recipients${dupCount > 0 ? ` (${dupCount} duplicate(s) skipped)` : ""}, ${concurrency} concurrent, ~${effectiveJitter}ms jitter${markSubscribed ? ", markSubscribed ON" : ""}`);
   let seq = 0;
-  const total = recipients.length;
+  const total = dedupedRecipients.length;
   const results = [];
   const worker = async () => {
     while (true) {
+      if (isStopRequested()) return;
       const n = seq++;
       if (n >= total) return;
-      const rcpt = recipients[n] || {};
+      const rcpt = dedupedRecipients[n] || {};
       const email = rcpt.email;
       const firstName = rcpt.firstName || "Customer";
       const lastName = rcpt.lastName || String(n + 1);
@@ -150728,7 +150789,24 @@ router7.post("/invoices/blast", async (req, res) => {
         res_item.error = "invalid email";
         res_item.ms = Date.now() - startedAt;
         results.push(res_item);
-        if (jitterMs > 0) await sleep(jitterMs + Math.floor(Math.random() * jitterMs));
+        blastProgress.processed++; blastProgress.failed++;
+        pushBlastEvent("warn", `#${n + 1} ${email || "(empty)"} — invalid email, skipped`);
+        if (effectiveJitter > 0) await sleep(effectiveJitter + Math.floor(Math.random() * effectiveJitter));
+        continue;
+      }
+      // DRY RUN: compute everything, skip all Wix calls. Lets you preview the per-recipient
+      // customization (sender name, title, amount, product, notes, #R/#N tag expansion)
+      // before committing to a real send.
+      if (dryRun) {
+        res_item.ok = true;
+        res_item.emailSent = false;
+        res_item.dryRun = true;
+        res_item.ms = Date.now() - startedAt;
+        results.push(res_item);
+        blastProgress.processed++;
+        blastProgress.results = results.slice(-50);
+        pushBlastEvent("info", `#${n + 1} ${email} — DRY RUN: sender="${sndName || "(default)"}" <${sndEmail || "(default)"}>, amount=${amt}, product="${itemName}", title="${invTitle || "(none)"}"`);
+        if (effectiveJitter > 0) await sleep(50);
         continue;
       }
       try {
@@ -150741,9 +150819,14 @@ router7.post("/invoices/blast", async (req, res) => {
           if (ca <= retryCount) await sleep(1200 * ca + Math.floor(Math.random() * 800));
         }
         if (!contactId) throw new Error("could not resolve Wix contact: " + contactErr);
-        // randomize issue date: this now actually flows into the Wix invoice (createInvoice
-        // honors issueMs). dueDate is derived inside createInvoice from dueDays + issueMs,
-        // so the randomized issue date also shifts the due date consistently.
+        // markSubscribed: subscribe the contact BEFORE sending the invoice email. This is
+        // the #1 inbox-deliverability fix — Wix silently suppresses emails to non-subscribed
+        // contacts on many accounts (the API returns success but no email is dispatched).
+        // Ported from the RSVP automation's subscribeBeforeRsvp option.
+        if (markSubscribed) {
+          try { await subscribeContact(headers, contactId, email); res_item.subscribed = true; }
+          catch (e) { pushBlastEvent("warn", `#${n + 1} ${email} — subscribe failed (non-fatal): ${e instanceof Error ? e.message : String(e)}`); }
+        }
         const issueMs = randomizeIssueDays ? Date.now() - Math.floor(Math.random() * randomizeIssueDays) * 86400000 : Date.now();
         const refNum = (referencePrefix || "INV-") + Date.now().toString().slice(-6) + Math.floor(Math.random() * 900 + 100);
         let created = null;
@@ -150794,12 +150877,21 @@ router7.post("/invoices/blast", async (req, res) => {
         res_item.emailSent = emailSent;
         res_item.attempts = (res_item.createAttempts || 1) + (res_item.sendAttempts || (retryCount + 1)) - 1;
         if (!emailSent) res_item.error = "invoice created but email send failed: " + sendErr;
+        // Activity log to DB (ported from RSVP automation) — persists blast results for
+        // later review in the dashboard's Activity Logs tab.
+        try { await db.insert(activityLogsTable).values({ type: "invoice-blast", apiKeyLabel: key.label, message: `${email} — invoice #${res_item.invoiceNumber || "?"} ${emailSent ? "SENT" : "FAILED"}${sndName ? ` from "${sndName}"` : ""}`, status: emailSent ? "success" : "failed" }); } catch {}
+        pushBlastEvent(emailSent ? "success" : "warn", `#${n + 1} ${email} — invoice #${res_item.invoiceNumber || "?"} ${emailSent ? "SENT" : "CREATED (no email)"}${sndName ? ` from "${sndName}"` : ""} (${Date.now() - startedAt}ms)`);
       } catch (e) {
         res_item.error = e instanceof Error ? e.message : String(e);
+        try { await db.insert(activityLogsTable).values({ type: "invoice-blast", apiKeyLabel: key.label, message: `${email} — FAILED: ${res_item.error}`, status: "failed" }); } catch {}
+        pushBlastEvent("error", `#${n + 1} ${email} — FAILED: ${res_item.error}`);
       }
       res_item.ms = Date.now() - startedAt;
       results.push(res_item);
-      if (jitterMs > 0) await sleep(jitterMs + Math.floor(Math.random() * jitterMs));
+      blastProgress.processed++;
+      if (res_item.emailSent) blastProgress.sent++; else blastProgress.failed++;
+      blastProgress.results = results.slice(-50);
+      if (effectiveJitter > 0) await sleep(effectiveJitter + Math.floor(Math.random() * effectiveJitter));
     }
   };
   const N = Math.max(1, Math.min(Number(concurrency) || 3, 10));
@@ -150807,8 +150899,39 @@ router7.post("/invoices/blast", async (req, res) => {
   for (let w = 0; w < N; w++) workers.push(worker());
   await Promise.all(workers);
   const sent = results.filter((r) => r.emailSent).length;
-  logger.info({ total, sent, failed: total - sent }, "invoice blast done");
-  res.json({ success: true, total, sent, failed: total - sent, results });
+  blastProgress.running = false;
+  blastProgress.finishedAt = new Date().toISOString();
+  const wasStopped = isStopRequested();
+  pushBlastEvent(wasStopped ? "warn" : "info", `Invoice blast ${wasStopped ? "STOPPED" : "done"}: ${results.length}/${total} processed, ${sent} sent, ${results.length - sent} failed${dupCount > 0 ? `, ${dupCount} duplicate(s) skipped` : ""}`);
+  logger.info({ total, sent, failed: total - sent, stopped: wasStopped }, "invoice blast done");
+  res.json({ success: true, total, sent, failed: total - sent, duplicates: dupCount, stopped: wasStopped, results });
+});
+// Live progress + stop endpoints (ported from the RSVP automation pattern). The UI polls
+// /api/invoices/blast/status during a blast to show real-time progress + event log, and
+// calls /api/invoices/blast/stop to abort a long-running blast cleanly (at the next recipient
+// boundary — in-flight Wix calls finish but no new recipients are started).
+var _invoiceBlastProgress = null;
+var _invoiceBlastStopRequested = false;
+router7.get("/invoices/blast/status", (_req, res) => {
+  if (!_invoiceBlastProgress) {
+    res.json({ running: false, message: "No invoice blast in progress" });
+    return;
+  }
+  res.json({
+    ..._invoiceBlastProgress,
+    stopRequested: _invoiceBlastStopRequested
+  });
+});
+router7.post("/invoices/blast/stop", (_req, res) => {
+  if (!_invoiceBlastProgress || !_invoiceBlastProgress.running) {
+    res.status(409).json({ success: false, message: "No invoice blast in progress" });
+    return;
+  }
+  _invoiceBlastStopRequested = true;
+  if (_invoiceBlastProgress.events) {
+    _invoiceBlastProgress.events.push({ ts: new Date().toISOString(), level: "warn", message: "Stop requested — will halt at the next recipient boundary" });
+  }
+  res.json({ success: true, message: "Stop requested — blast will halt at the next recipient boundary" });
 });
 var invoices_default = router7;
 
