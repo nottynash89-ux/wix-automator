@@ -147865,8 +147865,25 @@ async function createInvoice(headers, args) {
   // the "randomize issue date (days back)" option). Default to now.
   const issueDate = args.issueMs != null ? new Date(args.issueMs).toISOString() : args.issueDate ? new Date(args.issueDate).toISOString() : new Date().toISOString();
   // dueDate: honor an explicit dueDate; otherwise issueDate + dueDays (default 30).
+  // IMPORTANT: Wix displays dates in the SITE's timezone (US Mountain, GMT-7, based on
+  // the business address in Almont, CO). If we send dueDate = now() in UTC, a recipient
+  // sees it as the PREVIOUS US day (because UTC is ahead of US timezones). To make
+  // "Due in 0 days" show as the US current day, we compute the due date as end-of-day
+  // in US Mountain time (GMT-7), then convert back to UTC. This ensures the displayed
+  // date matches the US calendar day (not the UTC day, which can be 1 day ahead in the
+  // late US evening when UTC has already rolled to the next day).
+  const SITE_TZ_OFFSET_MS = 7 * 3600000; // US Mountain (GMT-7) — matches the Wix site's timezone
   const dueBase = args.issueMs != null ? args.issueMs : Date.now();
-  const dueDate = args.dueDate ? new Date(args.dueDate).toISOString() : new Date(dueBase + (args.dueDays != null ? args.dueDays : 30) * 86400000).toISOString();
+  const dueDaysNum = args.dueDays != null ? Number(args.dueDays) : 30;
+  let dueDate;
+  if (args.dueDate) {
+    dueDate = new Date(args.dueDate).toISOString();
+  } else {
+    // Shift to site timezone, add days, set to end-of-day, shift back to UTC.
+    const d = new Date(dueBase + dueDaysNum * 86400000 - SITE_TZ_OFFSET_MS);
+    d.setUTCHours(23, 59, 59, 999);
+    dueDate = new Date(d.getTime() + SITE_TZ_OFFSET_MS).toISOString();
+  }
   const referenceNumber = args.referenceNumber || `INV-${Date.now().toString().slice(-6)}${Math.floor(Math.random()*900+100)}`;
   // "Extra" top-level customization fields. `title` is a real Wix Invoices v4 field
   // (verified: it persists). `businessDetails` ({companyName, email}) customizes the
@@ -150671,6 +150688,38 @@ router7.post("/invoices/list", async (req, res) => {
     res.json({ invoices: [], error: msg });
   }
 });
+// Returns all active API keys that have at least one Wix site (filters out keys with no
+// sites, since invoices require a published site — unlike RSVP which creates sites on the
+// fly). For each key, returns the first site so the UI can auto-select it. This endpoint
+// powers the Invoice Blast UI's key dropdown: only keys that can actually send invoices
+// are shown.
+router7.get("/invoices/keys-with-sites", async (_req, res) => {
+  try {
+    const allKeys = await db.select().from(apiKeysTable).where(eq(apiKeysTable.status, "active"));
+    const result = [];
+    // Query sites for each key in parallel (Wix listSites is one call per key).
+    await Promise.all(allKeys.map(async (key) => {
+      try {
+        const sites = await listSites({ apiKey: key.apiKey, accountId: key.accountId });
+        if (sites && sites.length > 0) {
+          result.push({
+            id: String(key.id),
+            label: key.label || `Key ${key.id}`,
+            accountId: key.accountId,
+            sites: sites.map((s) => ({ siteId: s.siteId, displayName: s.displayName || s.siteId }))
+          });
+        }
+      } catch (e) {
+        logger.warn({ keyId: key.id, err: e instanceof Error ? e.message : String(e) }, "keys-with-sites: listSites failed for key");
+      }
+    }));
+    res.json({ keys: result });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    logger.warn({ err: msg }, "keys-with-sites failed");
+    res.status(500).json({ keys: [], error: msg });
+  }
+});
 router7.post("/invoices/blast", async (req, res) => {
   const {
     apiKeyId, siteId, recipients = [],
@@ -150680,15 +150729,56 @@ router7.post("/invoices/blast", async (req, res) => {
     title, itemDescription, itemDescriptions = [], notes, notesPool = [],
     quantity = 1, referencePrefix = "INV-", metadata,
     senderName, senderNames = [], senderEmail, senderEmails = [],
-    dryRun = false, markSubscribed = false
+    dryRun = false, markSubscribed = false,
+    // MULTI-KEY ROTATION (ported from RSVP automation). When apiKeyIds[] is provided,
+    // the blast rotates across multiple keys — each key sends up to `emailsPerKey`
+    // invoices, then the next key takes over. This spreads the Wix quota load across
+    // accounts (Wix silently throttles high-volume sends from a single account).
+    // siteIds is a { [keyId]: siteId } map — each key needs its own site (invoices
+    // require a published site). If omitted for a key, falls back to its first site.
+    apiKeyIds, siteIds, emailsPerKey = 0
   } = req.body || {};
-  if (!apiKeyId || !siteId || !Array.isArray(recipients) || !recipients.length) {
-    res.status(400).json({ success: false, message: "apiKeyId, siteId and a non-empty recipients[] are required" });
+  // Build the key pool: either multi-key (apiKeyIds[]) or single-key (apiKeyId+siteId).
+  let keyPool = [];
+  if (Array.isArray(apiKeyIds) && apiKeyIds.length > 0) {
+    // Multi-key mode: load all selected keys + their sites.
+    const rows = await db.select().from(apiKeysTable).where(eq(apiKeysTable.status, "active"));
+    const sidMap = siteIds && typeof siteIds === "object" ? siteIds : {};
+    for (const kid of apiKeyIds) {
+      const k = rows.find((r) => String(r.id) === String(kid));
+      if (!k) continue;
+      let sid = sidMap[String(kid)];
+      if (!sid) {
+        // Auto-pick the first site for this key.
+        try {
+          const sites = await listSites({ apiKey: k.apiKey, accountId: k.accountId });
+          if (sites && sites.length > 0) sid = sites[0].siteId;
+        } catch {}
+      }
+      if (!sid) continue; // skip keys with no site
+      keyPool.push({ id: k.id, apiKey: k.apiKey, accountId: k.accountId, label: k.label, siteId: sid, sent: 0 });
+    }
+    if (keyPool.length === 0) {
+      res.status(400).json({ success: false, message: "None of the selected API keys have sites. Add a site to at least one key first." });
+      return;
+    }
+  } else {
+    // Single-key mode (back-compat with the old UI).
+    if (!apiKeyId || !siteId) {
+      res.status(400).json({ success: false, message: "apiKeyId + siteId (or apiKeyIds[] + siteIds) and a non-empty recipients[] are required" });
+      return;
+    }
+    const [key] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, parseInt(apiKeyId)));
+    if (!key) { res.status(404).json({ success: false, message: "API key not found" }); return; }
+    keyPool.push({ id: key.id, apiKey: key.apiKey, accountId: key.accountId, label: key.label, siteId, sent: 0 });
+  }
+  if (!Array.isArray(recipients) || !recipients.length) {
+    res.status(400).json({ success: false, message: "recipients[] is required" });
     return;
   }
-  const [key] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, parseInt(apiKeyId)));
-  if (!key) { res.status(404).json({ success: false, message: "API key not found" }); return; }
-  const headers = { apiKey: key.apiKey, accountId: key.accountId, siteId };
+  // Per-recipient key assignment: round-robin with cap. Each key gets up to emailsPerKey
+  // recipients; if emailsPerKey is 0, the first key gets all (back-compat single-key mode).
+  const perKeyCap = Number(emailsPerKey) > 0 ? Number(emailsPerKey) : Infinity;
   // line-item NAME pool (back-compat: the old UI's `descriptions`/`description`).
   const namePool = descriptions && descriptions.length ? descriptions : (description ? [description] : ["Invoice"]);
   // line-item DESCRIPTION pool (customItem.description — a separate field from the name).
@@ -150761,16 +150851,48 @@ router7.post("/invoices/blast", async (req, res) => {
     blastProgress.events.push({ ts: new Date().toISOString(), level, message });
     if (blastProgress.events.length > 200) blastProgress.events.splice(0, blastProgress.events.length - 200);
   };
-  pushBlastEvent("info", `Invoice blast started${dryRun ? " (DRY RUN — no Wix calls)" : ""}: ${dedupedRecipients.length} recipients${dupCount > 0 ? ` (${dupCount} duplicate(s) skipped)` : ""}, ${concurrency} concurrent, ~${effectiveJitter}ms jitter${markSubscribed ? ", markSubscribed ON" : ""}`);
+  pushBlastEvent("info", `Invoice blast started${dryRun ? " (DRY RUN — no Wix calls)" : ""}: ${dedupedRecipients.length} recipients${dupCount > 0 ? ` (${dupCount} duplicate(s) skipped)` : ""}, ${keyPool.length} key(s)${keyPool.length > 1 ? ` (rotating every ${perKeyCap === Infinity ? "∞" : perKeyCap} email(s))` : ""}, ${concurrency} concurrent, ~${effectiveJitter}ms jitter${markSubscribed ? ", markSubscribed ON" : ""}`);
+  // Per-key stats for the result summary (ported from RSVP automation's keyResults).
+  const keyStats = {};
+  for (const kp of keyPool) keyStats[kp.id] = { apiKeyId: String(kp.id), label: kp.label || `Key ${kp.id}`, sent: 0, failed: 0, total: 0 };
+  // Pre-assign recipients to keys (round-robin with cap). This is atomic and avoids race
+  // conditions when multiple workers grab the next recipient simultaneously — each
+  // recipient already knows which key it belongs to before the worker starts.
+  const assignments = []; // [{recipient, keyPoolEntry}]
+  let keyIdx = 0;
+  for (const rcpt of dedupedRecipients) {
+    // Find the next key that hasn't hit its cap.
+    let assigned = null;
+    for (let i = 0; i < keyPool.length; i++) {
+      const idx = (keyIdx + i) % keyPool.length;
+      if (keyPool[idx].sent < perKeyCap) {
+        keyIdx = idx;
+        assigned = keyPool[idx];
+        keyPool[idx].sent++;
+        break;
+      }
+    }
+    assignments.push({ recipient: rcpt, key: assigned });
+  }
+  function nextKey() { return null; } // unused (kept for back-compat)
   let seq = 0;
-  const total = dedupedRecipients.length;
+  const total = assignments.length;
   const results = [];
   const worker = async () => {
     while (true) {
       if (isStopRequested()) return;
       const n = seq++;
       if (n >= total) return;
-      const rcpt = dedupedRecipients[n] || {};
+      const { recipient: rcpt, key: kp } = assignments[n];
+      if (!kp) {
+        // All keys exhausted their cap before this recipient.
+        const email = rcpt?.email || "(empty)";
+        const res_item = { n, email, ok: false, error: "all API keys exhausted their email cap", ms: 0 };
+        results.push(res_item);
+        blastProgress.processed++; blastProgress.failed++;
+        pushBlastEvent("error", `#${n + 1} ${email} — all keys exhausted (increase emailsPerKey or add more keys)`);
+        continue;
+      }
       const email = rcpt.email;
       const firstName = rcpt.firstName || "Customer";
       const lastName = rcpt.lastName || String(n + 1);
@@ -150794,6 +150916,9 @@ router7.post("/invoices/blast", async (req, res) => {
         if (effectiveJitter > 0) await sleep(effectiveJitter + Math.floor(Math.random() * effectiveJitter));
         continue;
       }
+      const headers = { apiKey: kp.apiKey, accountId: kp.accountId, siteId: kp.siteId };
+      res_item.apiKeyId = String(kp.id);
+      res_item.apiKeyLabel = kp.label;
       // DRY RUN: compute everything, skip all Wix calls. Lets you preview the per-recipient
       // customization (sender name, title, amount, product, notes, #R/#N tag expansion)
       // before committing to a real send.
@@ -150805,7 +150930,8 @@ router7.post("/invoices/blast", async (req, res) => {
         results.push(res_item);
         blastProgress.processed++;
         blastProgress.results = results.slice(-50);
-        pushBlastEvent("info", `#${n + 1} ${email} — DRY RUN: sender="${sndName || "(default)"}" <${sndEmail || "(default)"}>, amount=${amt}, product="${itemName}", title="${invTitle || "(none)"}"`);
+        keyStats[kp.id].total++;
+        pushBlastEvent("info", `#${n + 1} ${email} — DRY RUN via key "${kp.label}": sender="${sndName || "(default)"}" <${sndEmail || "(default)"}>, amount=${amt}, product="${itemName}", title="${invTitle || "(none)"}"`);
         if (effectiveJitter > 0) await sleep(50);
         continue;
       }
@@ -150877,20 +151003,25 @@ router7.post("/invoices/blast", async (req, res) => {
         res_item.emailSent = emailSent;
         res_item.attempts = (res_item.createAttempts || 1) + (res_item.sendAttempts || (retryCount + 1)) - 1;
         if (!emailSent) res_item.error = "invoice created but email send failed: " + sendErr;
+        keyStats[kp.id].total++;
+        if (emailSent) keyStats[kp.id].sent++; else keyStats[kp.id].failed++;
         // Activity log to DB (ported from RSVP automation) — persists blast results for
         // later review in the dashboard's Activity Logs tab.
-        try { await db.insert(activityLogsTable).values({ type: "invoice-blast", apiKeyLabel: key.label, message: `${email} — invoice #${res_item.invoiceNumber || "?"} ${emailSent ? "SENT" : "FAILED"}${sndName ? ` from "${sndName}"` : ""}`, status: emailSent ? "success" : "failed" }); } catch {}
-        pushBlastEvent(emailSent ? "success" : "warn", `#${n + 1} ${email} — invoice #${res_item.invoiceNumber || "?"} ${emailSent ? "SENT" : "CREATED (no email)"}${sndName ? ` from "${sndName}"` : ""} (${Date.now() - startedAt}ms)`);
+        try { await db.insert(activityLogsTable).values({ type: "invoice-blast", apiKeyLabel: kp.label, message: `${email} — invoice #${res_item.invoiceNumber || "?"} ${emailSent ? "SENT" : "FAILED"}${sndName ? ` from "${sndName}"` : ""}`, status: emailSent ? "success" : "failed" }); } catch {}
+        pushBlastEvent(emailSent ? "success" : "warn", `#${n + 1} ${email} via [${kp.label}] — invoice #${res_item.invoiceNumber || "?"} ${emailSent ? "SENT" : "CREATED (no email)"}${sndName ? ` from "${sndName}"` : ""} (${Date.now() - startedAt}ms)`);
       } catch (e) {
         res_item.error = e instanceof Error ? e.message : String(e);
-        try { await db.insert(activityLogsTable).values({ type: "invoice-blast", apiKeyLabel: key.label, message: `${email} — FAILED: ${res_item.error}`, status: "failed" }); } catch {}
-        pushBlastEvent("error", `#${n + 1} ${email} — FAILED: ${res_item.error}`);
+        keyStats[kp.id].total++;
+        keyStats[kp.id].failed++;
+        try { await db.insert(activityLogsTable).values({ type: "invoice-blast", apiKeyLabel: kp.label, message: `${email} — FAILED: ${res_item.error}`, status: "failed" }); } catch {}
+        pushBlastEvent("error", `#${n + 1} ${email} via [${kp.label}] — FAILED: ${res_item.error}`);
       }
       res_item.ms = Date.now() - startedAt;
       results.push(res_item);
       blastProgress.processed++;
       if (res_item.emailSent) blastProgress.sent++; else blastProgress.failed++;
       blastProgress.results = results.slice(-50);
+      blastProgress.keyStats = Object.values(keyStats);
       if (effectiveJitter > 0) await sleep(effectiveJitter + Math.floor(Math.random() * effectiveJitter));
     }
   };
@@ -150901,10 +151032,11 @@ router7.post("/invoices/blast", async (req, res) => {
   const sent = results.filter((r) => r.emailSent).length;
   blastProgress.running = false;
   blastProgress.finishedAt = new Date().toISOString();
+  blastProgress.keyStats = Object.values(keyStats);
   const wasStopped = isStopRequested();
-  pushBlastEvent(wasStopped ? "warn" : "info", `Invoice blast ${wasStopped ? "STOPPED" : "done"}: ${results.length}/${total} processed, ${sent} sent, ${results.length - sent} failed${dupCount > 0 ? `, ${dupCount} duplicate(s) skipped` : ""}`);
-  logger.info({ total, sent, failed: total - sent, stopped: wasStopped }, "invoice blast done");
-  res.json({ success: true, total, sent, failed: total - sent, duplicates: dupCount, stopped: wasStopped, results });
+  pushBlastEvent(wasStopped ? "warn" : "info", `Invoice blast ${wasStopped ? "STOPPED" : "done"}: ${results.length}/${total} processed, ${sent} sent, ${results.length - sent} failed${dupCount > 0 ? `, ${dupCount} duplicate(s) skipped` : ""}${keyPool.length > 1 ? ` — per key: ${Object.values(keyStats).map((k) => `${k.label}=${k.sent}/${k.total}`).join(", ")}` : ""}`);
+  logger.info({ total, sent, failed: total - sent, stopped: wasStopped, keyStats }, "invoice blast done");
+  res.json({ success: true, total, sent, failed: total - sent, duplicates: dupCount, stopped: wasStopped, keyStats: Object.values(keyStats), results });
 });
 // Live progress + stop endpoints (ported from the RSVP automation pattern). The UI polls
 // /api/invoices/blast/status during a blast to show real-time progress + event log, and
