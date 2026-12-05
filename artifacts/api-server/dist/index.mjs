@@ -128807,6 +128807,24 @@ var RunTicketedAutomationBody = objectType({
   customSiteName: stringType().optional().describe(
     "Optional custom name for every created site. If blank, a random name is generated per site."
   ),
+  siteNamePool: arrayType(stringType()).optional().describe(
+    "Pool of site names picked randomly per site. When provided, overrides customSiteName."
+  ),
+  siteNameSuffix: booleanType().default(false).describe(
+    "When true, appends a short random suffix to each generated site name for uniqueness"
+  ),
+  // Custom confirmation email (same as RSVP)
+  wixConfirmSubject: stringType().optional().describe("Subject line for the Wix ticket confirmation email"),
+  wixConfirmMessage: stringType().optional().describe("Message body for the Wix ticket confirmation email"),
+  wixConfirmShowCalendar: booleanType().default(false).describe(
+    'Whether to show the "Add to Google Calendar" link in the confirmation email'
+  ),
+  subscribeBeforeRsvp: booleanType().default(false).describe(
+    "Whether to create and subscribe the contact in Wix before the ticket order"
+  ),
+  enableReminder: booleanType().default(false).describe(
+    "Auto-enable Wix's reminder email for each event. Reminder fires ~24h before event start."
+  ),
   currency: stringType().min(runTicketedAutomationBodyCurrencyMin).max(runTicketedAutomationBodyCurrencyMax).default(runTicketedAutomationBodyCurrencyDefault).describe("ISO 4217 currency code used for the ticket tier"),
   ticketTierName: stringType().default(runTicketedAutomationBodyTicketTierNameDefault).describe("Name of the single ticket tier created on every event"),
   ticketPrice: numberType().min(runTicketedAutomationBodyTicketPriceMin).default(runTicketedAutomationBodyTicketPriceDefault).describe(
@@ -128819,6 +128837,7 @@ var RunTicketedAutomationBody = objectType({
     "How many guests to add to each site's ticketed event before rotating to the next site"
   ),
   delayMs: numberType().min(runTicketedAutomationBodyDelayMsMin).max(runTicketedAutomationBodyDelayMsMax).default(runTicketedAutomationBodyDelayMsDefault).describe("Delay between complimentary orders (ms) to avoid rate limits"),
+  siteDelayMs: numberType().min(0).max(60000).default(8000).describe("Delay between creating consecutive sites within the same API key (ms)"),
   dryRun: booleanType().default(runTicketedAutomationBodyDryRunDefault).describe("Simulate the run without making real Wix API calls"),
   guests: arrayType(
     objectType({
@@ -151733,17 +151752,27 @@ router11.post("/ticketed-events/automation/run", async (req, res) => {
     eventDescription,
     eventImageUrl,
     customSiteName,
+    siteNamePool,
+    siteNameSuffix = false,
+    wixConfirmSubject,
+    wixConfirmMessage,
+    wixConfirmShowCalendar = false,
+    subscribeBeforeRsvp = false,
+    enableReminder = false,
     currency = "USD",
     ticketTierName = "General Admission",
     ticketPrice = 0,
     sitesPerKey = 5,
     guestsPerSite = 50,
     delayMs = 250,
+    siteDelayMs = 8000,
     dryRun = false,
-    subscribeBeforeRsvp = false,
     guests
   } = parsed.data;
   const imageFormat = req.body.imageFormat || "jpeg";
+  const eventStartMinutes = Number(req.body.eventStartMinutes) || 90;
+  const eventDurationMinutes = Number(req.body.eventDurationMinutes) || 120;
+  const eventLocation = req.body.eventLocation || "";
   const publicBaseUrl = getPublicBaseUrl2(req);
   const imagePool = parseImagePool2(eventImageUrl).map((url3) => rewriteUrlOrigin2(url3, publicBaseUrl));
   automationRunning2 = true;
@@ -151850,7 +151879,15 @@ router11.post("/ticketed-events/automation/run", async (req, res) => {
           let siteName = "";
           try {
             progress2.currentStep = `[${key.label}] Site ${s + 1}/${sitesPerKey}: creating`;
-            siteName = customSiteName?.trim() || randomSiteName();
+            // Site name: pool > customSiteName > random. Add suffix if enabled.
+            if (siteNamePool && siteNamePool.length > 0) {
+              siteName = pickRandom2(siteNamePool);
+            } else {
+              siteName = customSiteName?.trim() || randomSiteName();
+            }
+            if (siteNameSuffix) {
+              siteName = `${siteName} ${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+            }
             if (dryRun) {
               siteId = `DRY-SITE-${Date.now()}-${siteIndex}`;
               await sleep4(80);
@@ -151909,8 +151946,9 @@ router11.post("/ticketed-events/automation/run", async (req, res) => {
               }
             }
             progress2.currentStep = `[${key.label}] Site ${s + 1}: creating ticketed event`;
-            const startDate = new Date(Date.now() + 90 * 60 * 1e3).toISOString();
-            const endDate = new Date(Date.now() + 90 * 60 * 1e3 + 2 * 36e5).toISOString();
+            const startDate = new Date(Date.now() + eventStartMinutes * 60 * 1e3).toISOString();
+            const endDate = new Date(Date.now() + eventStartMinutes * 60 * 1e3 + eventDurationMinutes * 60 * 1e3).toISOString();
+            const locName = eventLocation?.trim() || "Online";
             if (dryRun) {
               eventId = `DRY-EVENT-${Date.now()}-${siteIndex}`;
               ticketDefinitionIds = [`DRY-TIER-${Date.now()}-${siteIndex}`];
@@ -151921,7 +151959,7 @@ router11.post("/ticketed-events/automation/run", async (req, res) => {
                 description: eventDescription || "Ticketed event",
                 startDate,
                 endDate,
-                location: "Online",
+                location: locName,
                 currency,
                 tickets: [{ name: ticketTierName, price: ticketPrice, quantity: guestsPerSite }]
               });
@@ -151976,16 +152014,32 @@ router11.post("/ticketed-events/automation/run", async (req, res) => {
               }
             }
             if (!dryRun && eventId && startDate && endDate) {
+              // Custom confirmation email (same as RSVP). Use custom subject/message if
+              // provided, otherwise auto-randomize (same as RSVP).
+              const subj = wixConfirmSubject || randomConfirmSubject();
+              const msg = wixConfirmMessage || varyBodyText(void 0);
               const msgResult = await updateEventMessages(siteHeaders, eventId, {
-                subject: randomConfirmSubject(),
-                message: varyBodyText(void 0),
+                subject: subj,
+                message: msg,
                 showViewEventButton: false,
-                showCalendarLink: false,
+                showCalendarLink: wixConfirmShowCalendar,
                 startDate,
                 endDate
               });
-              if (msgResult.ok) pushEvent2("success", `[${key.label}] Site ${s + 1}: confirmation email configured`);
+              if (msgResult.ok) pushEvent2("success", `[${key.label}] Site ${s + 1}: confirmation email configured${wixConfirmSubject ? ` (custom subject)` : " (auto-randomized)"}`);
               else pushEvent2("warn", `[${key.label}] Site ${s + 1}: email config \u2014 ${(msgResult.error || `HTTP ${msgResult.status}`).slice(0, 120)}`);
+              // 24h reminder email (same as RSVP).
+              if (enableReminder) {
+                try {
+                  const remResult = await setEventReminderEnabled(siteHeaders, {
+                    eventId, enabled: true, startDate, endDate
+                  });
+                  if (remResult.ok) pushEvent2("success", `[${key.label}] Site ${s + 1}: reminder enabled`);
+                  else pushEvent2("warn", `[${key.label}] Site ${s + 1}: reminder enable failed \u2014 ${(remResult.error || "").slice(0, 100)}`);
+                } catch (e) {
+                  pushEvent2("warn", `[${key.label}] Site ${s + 1}: reminder threw \u2014 ${e instanceof Error ? e.message.slice(0, 100) : String(e)}`);
+                }
+              }
             } else if (dryRun) {
               kr.emailsSent++;
             }
@@ -152011,6 +152065,12 @@ router11.post("/ticketed-events/automation/run", async (req, res) => {
             kr.error = msg.slice(0, 200);
             pushEvent2("error", `[${key.label}] Site ${s + 1} setup FAILED: ${msg.slice(0, 200)}`);
             await addLog6("ticketed-automation", key.label, `Site setup failed: ${msg.slice(0, 300)}`, "error");
+          }
+          // Delay between sites within the same key (same as RSVP).
+          if (s < sitesPerKey - 1 && siteDelayMs > 0 && !stopRequested2) {
+            const wait = siteDelayMs + Math.floor(Math.random() * 2000);
+            pushEvent2("info", `[${key.label}] Waiting ${(wait / 1000).toFixed(1)}s before next site\u2026`);
+            await sleep4(wait);
           }
         }
       }
