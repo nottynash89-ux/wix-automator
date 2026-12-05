@@ -146734,10 +146734,12 @@ async function wixFetch(method, path5, headers, body, retries = 3, appId) {
   if (headers.accountId) h["wix-account-id"] = headers.accountId;
   if (headers.siteId) h["wix-site-id"] = headers.siteId;
   if (appId) h["wix-app-id"] = appId;
-  const activeProxy = getActiveProxy();
-  const dispatcher = activeProxy ? getProxyAgent(buildProxyUrl(activeProxy)) : sharedAgent;
   let lastErr = null;
   for (let attempt = 0; attempt < retries; attempt++) {
+    // Pick a fresh proxy per-retry (rotates through the pool). Previously the proxy was
+    // picked ONCE before the loop — if it was dead, all retries failed with "fetch failed".
+    const activeProxy = getActiveProxy();
+    const dispatcher = activeProxy ? getProxyAgent(buildProxyUrl(activeProxy)) : sharedAgent;
     await wixSemaphore.acquire();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), WIX_TIMEOUT_MS);
@@ -147750,6 +147752,11 @@ async function createOrder(headers, opts) {
           productName: { original: opts.productName },
           quantity: 1,
           price: { amount: String(opts.price) },
+          // Wix now requires taxInfo on each line item — without it the order create
+          // returns 400 "Either order.lineItem.taxInfo or order.lineItem.taxDetails
+          // must be defined." Set taxIncludedInPrice:false + taxable:false for the
+          // manual/test orders this app creates.
+          taxInfo: { taxIncludedInPrice: false, taxable: false },
           catalogReference: {
             catalogItemId: opts.productId,
             appId: WIX_APPS.STORES
@@ -147769,28 +147776,44 @@ async function createOrder(headers, opts) {
   return r.data?.order?.id;
 }
 async function markOrderPaid(headers, orderId, amount, currency) {
+  // Correct endpoint: POST /ecom/v1/payments/orders/{orderId}/add-payment
+  // (NOT /ecom/v1/orders/{orderId}/transactions/payments — that returns 404).
+  // The correct status for offline/manual payments is "APPROVED" (not "PAID" — that
+  // returns "Status UNRECOGNIZED is forbidden"). With status:"APPROVED" +
+  // regularPaymentDetails.offlinePayment:true, the order's paymentStatus flips to PAID
+  // and balanceSummary.paid shows the full amount. Verified live.
+  // Ref: https://dev.wix.com/docs/api-reference/e-commerce/orders/order-transactions/add-payments
   const r = await wixFetch(
     "POST",
-    `/ecom/v1/orders/${orderId}/transactions/payments`,
+    `/ecom/v1/payments/orders/${orderId}/add-payment`,
     headers,
     {
       payments: [
         {
           amount: { amount: String(amount), currency },
-          method: "ManualPayment",
-          regionalPaymentMethod: "Other"
+          status: "APPROVED",
+          regularPaymentDetails: {
+            offlinePayment: true,
+            paymentMethodName: { buyerLanguageName: "Manual Payment" }
+          }
         }
       ]
-    }
+    },
+    3,
+    WIX_APPS.STORES
   );
   return r.ok;
 }
 async function sendOrderConfirmationEmail(headers, orderId) {
+  // Wix's ecom send-confirmation-email endpoint requires the Stores app ID header
+  // (wix-app-id: 1380b703-...) — without it the endpoint returns 404.
   const r = await wixFetch(
     "POST",
     `/ecom/v1/orders/${orderId}/send-confirmation-email`,
     headers,
-    {}
+    {},
+    3,
+    WIX_APPS.STORES
   );
   if (!r.ok)
     return {
@@ -148256,19 +148279,25 @@ async function updateSenderDetails(headers, opts) {
   return { ok: true, verificationSent: true };
 }
 async function createTicketedEventWithTiers(headers, opts) {
-  const er = await wixFetch("POST", "/events/v3/events", headers, {
-    event: {
-      title: opts.eventName,
-      shortDescription: opts.description || "",
-      dateAndTimeSettings: {
-        startDate: opts.startDate,
-        endDate: opts.endDate,
-        timeZoneId: "America/Los_Angeles"
-      },
-      location: { name: opts.location || "Online", type: "ONLINE" },
-      registration: { initialType: "TICKETING" }
-    }
-  }, 3, WIX_APPS.EVENTS);
+  const eventBody = {
+    title: opts.eventName,
+    shortDescription: opts.description || "",
+    dateAndTimeSettings: {
+      startDate: opts.startDate,
+      endDate: opts.endDate,
+      timeZoneId: opts.timeZoneId || "America/Los_Angeles"
+    },
+    location: { name: opts.location || "Online", type: "ONLINE" },
+    registration: { initialType: "TICKETING" }
+  };
+  // Detailed description (aboutEvent) — shown on the event page.
+  if (opts.aboutEvent) eventBody.detailedDescription = opts.aboutEvent;
+  // Cover image: Wix's mainImage field requires a Wix media ID (not a URL). To attach a
+  // cover image from a URL, we'd need to upload it to Wix media first (like the RSVP
+  // automation does with uploadMediaFromBytes + attachEventImage). For the standalone
+  // ticketed-events route, we skip mainImage on create — the dashboard's bulk automation
+  // runner handles cover images properly via the upload+attach flow.
+  const er = await wixFetch("POST", "/events/v3/events", headers, { event: eventBody }, 3, WIX_APPS.EVENTS);
   if (!er.ok)
     return {
       ok: false,
@@ -148305,28 +148334,86 @@ async function createTicketedEventWithTiers(headers, opts) {
 async function placeComplimentaryTicketOrder(headers, opts) {
   const [first, ...rest] = opts.buyerName.split(" ");
   const last = rest.join(" ") || "Guest";
-  const tickets = opts.ticketDefinitionIds.map((id) => ({
-    ticketDefinitionId: id,
-    quantity: 1
-  }));
-  const r = await wixFetch(
+  // The ticketing checkout flow requires 3 steps:
+  // 1. Create a ticket reservation (POST /events/v1/ticket-reservations) — reserves
+  //    tickets for 20 min and returns a reservationId.
+  // 2. Checkout (POST /events/v1/checkout) with the reservationId + guest details.
+  //    This creates an order with status INITIATED.
+  // 3. Confirm order (POST /events/v1/events/{eventId}/orders/confirm) — flips the
+  //    order status from INITIATED to PAID + triggers Wix to email the ticket PDF
+  //    to the buyer automatically. This is the equivalent of "mark as paid" for
+  //    ticketed events — it's what actually sends the ticket email.
+  // For complimentary/free tickets (price:0), the confirm step is what triggers
+  // the "Thanks for registering! Here are your tickets" email with the PDF attached.
+  // Refs:
+  //   https://dev.wix.com/docs/api-reference/events/registration/ticketing/ticket-reservations/create-ticket-reservation
+  //   https://dev.wix.com/docs/api-reference/events/registration/ticketing/orders/checkout
+  //   https://dev.wix.com/docs/api-reference/events/registration/ticketing/orders/confirm-order
+
+  // Step 1: Create ticket reservation
+  const reservResp = await wixFetch(
     "POST",
-    `/events/v3/orders/${opts.eventId}/checkout`,
+    "/events/v1/ticket-reservations",
     headers,
     {
-      tickets,
-      buyer: { firstName: first, lastName: last, email: opts.buyerEmail },
-      paymentDetails: { method: "OFFLINE", complimentary: true }
+      ticketReservation: {
+        tickets: opts.ticketDefinitionIds.map((id) => ({
+          ticketDefinitionId: id,
+          quantity: 1
+        }))
+      }
     },
     3,
     WIX_APPS.EVENTS
   );
-  if (!r.ok)
-    return {
-      ok: false,
-      error: `Place order: ${r.error?.slice(0, 250) || `HTTP ${r.status}`}`
-    };
-  return { ok: true, orderId: r.data?.order?.id || r.data?.orderId };
+  if (!reservResp.ok)
+    return { ok: false, error: `Create reservation: ${reservResp.error?.slice(0, 250) || `HTTP ${reservResp.status}`}` };
+  const reservationId = reservResp.data?.ticketReservation?.id || reservResp.data?.id;
+  if (!reservationId)
+    return { ok: false, error: "Reservation created but no reservationId returned" };
+
+  // Step 2: Checkout with the reservationId + guest details
+  const checkoutResp = await wixFetch(
+    "POST",
+    "/events/v1/checkout",
+    headers,
+    {
+      eventId: opts.eventId,
+      reservationId,
+      guests: opts.ticketDefinitionIds.map((id) => ({
+        ticketDefinitionId: id,
+        quantity: 1,
+        form: {
+          inputValues: [
+            { inputName: "firstName", value: first },
+            { inputName: "lastName", value: last },
+            { inputName: "email", value: opts.buyerEmail }
+          ]
+        }
+      }))
+    },
+    3,
+    WIX_APPS.EVENTS
+  );
+  if (!checkoutResp.ok)
+    return { ok: false, error: `Checkout: ${checkoutResp.error?.slice(0, 250) || `HTTP ${checkoutResp.status}`}` };
+  const orderNumber = checkoutResp.data?.order?.orderNumber || checkoutResp.data?.order?.id;
+
+  // Step 3: Confirm the order — this triggers the ticket email + PDF.
+  // Only confirm if we have an orderNumber (the confirm API requires it).
+  if (orderNumber) {
+    const confirmResp = await wixFetch(
+      "POST",
+      `/events/v1/events/${opts.eventId}/orders/confirm`,
+      headers,
+      { orderNumber: [orderNumber] },
+      3,
+      WIX_APPS.EVENTS
+    );
+    if (!confirmResp.ok)
+      logger.warn({ eventId: opts.eventId, orderNumber, error: confirmResp.error }, "placeComplimentaryTicketOrder: confirm failed (non-fatal — order still created)");
+  }
+  return { ok: true, orderId: orderNumber || reservationId };
 }
 async function setEventReminderEnabled(headers, opts) {
   const r = await wixFetch(
@@ -151402,11 +151489,15 @@ router10.post("/ticketed-events/run", async (req, res) => {
   const headers = { apiKey: key.apiKey, accountId: key.accountId, siteId: v.siteId };
   try {
     await installApp(headers, WIX_APPS.EVENTS);
+    const eventStartDate = typeof v.startDate === "string" ? v.startDate : new Date(v.startDate).toISOString();
+    const eventEndDate = typeof v.endDate === "string" ? v.endDate : new Date(v.endDate).toISOString();
     const created = await createTicketedEventWithTiers(headers, {
       eventName: v.eventName,
       description: v.description,
-      startDate: typeof v.startDate === "string" ? v.startDate : new Date(v.startDate).toISOString(),
-      endDate: typeof v.endDate === "string" ? v.endDate : new Date(v.endDate).toISOString(),
+      aboutEvent: req.body.aboutEvent,
+      timeZoneId: req.body.timeZoneId,
+      startDate: eventStartDate,
+      endDate: eventEndDate,
       location: v.location,
       currency: v.currency,
       tickets: v.tickets.map((t) => ({ name: t.name, price: t.price, quantity: t.quantity }))
@@ -151416,6 +151507,83 @@ router10.post("/ticketed-events/run", async (req, res) => {
       await addLog5(key.label, `Ticketed event creation failed: ${created.error}`, "error");
       res.json({ success: false, message: created.error || "Failed to create event", error: created.error, eventId: created.eventId });
       return;
+    }
+    // Cover image: upload + attach (same flow as RSVP automation).
+    // - App-hosted images (/api/uploads/...): use uploadEventImage which handles the
+    //   loopback + varied-format flow (same as RSVP automation).
+    // - External images (https://...): fetch directly, then upload to Wix media.
+    // The dashboard's "paste HTML to render as image" feature produces app-hosted URLs
+    // (via html2canvas → /api/upload-images), so those go through the loopback flow.
+    let imageAttached = false;
+    if (req.body.imageUrl) {
+      try {
+        let uploaded;
+        const isAppHosted = req.body.imageUrl.includes("/api/uploads/") || req.body.imageUrl.startsWith("/");
+        if (isAppHosted) {
+          // App-hosted image — use the loopback flow (same as RSVP automation).
+          uploaded = await uploadEventImage(headers, req.body.imageUrl);
+        } else {
+          // External URL — fetch directly, then upload to Wix media.
+          const imgResp = await (0, import_undici.fetch)(req.body.imageUrl, { redirect: "follow" });
+          if (imgResp.ok) {
+            const ct = imgResp.headers.get("content-type") || "image/jpeg";
+            const mimeType = ct.includes("png") ? "image/png" : ct.includes("webp") ? "image/webp" : "image/jpeg";
+            const bytes = Buffer.from(await imgResp.arrayBuffer());
+            if (bytes && bytes.length > 0) {
+              const ext = mimeType === "image/png" ? "png" : mimeType === "image/webp" ? "webp" : "jpg";
+              const fileName = `cover-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`;
+              const upRes = await uploadMediaFromBytes(headers, bytes, mimeType, fileName);
+              uploaded = upRes.ok ? { ok: true, id: upRes.id, url: upRes.url, width: upRes.width, height: upRes.height } : upRes;
+            } else {
+              uploaded = { ok: false, error: "external image fetch returned empty body" };
+            }
+          } else {
+            uploaded = { ok: false, error: `external image fetch HTTP ${imgResp.status}` };
+          }
+        }
+        if (uploaded && uploaded.ok) {
+          const attached = await attachEventImage(headers, created.eventId, {
+            id: uploaded.id, url: uploaded.url, width: uploaded.width, height: uploaded.height,
+            altText: v.eventName || "Event cover image"
+          });
+          imageAttached = attached.ok;
+          if (!attached.ok)
+            req.log.warn({ eventId: created.eventId, error: attached.error }, "ticketed-events: cover image attach failed (non-fatal)");
+        } else {
+          req.log.warn({ eventId: created.eventId, error: uploaded?.error || "upload failed" }, "ticketed-events: cover image upload failed (non-fatal)");
+        }
+      } catch (e) {
+        req.log.warn({ eventId: created.eventId, err: e instanceof Error ? e.message : String(e) }, "ticketed-events: cover image threw (non-fatal)");
+      }
+    }
+    // Confirmation email customization (same as RSVP). Custom subject + body for the
+    // ticket confirmation email. If not provided, Wix uses its default.
+    if (req.body.confirmationSubject || req.body.confirmationMessage) {
+      try {
+        const msgResult = await updateEventMessages(headers, created.eventId, {
+          subject: req.body.confirmationSubject,
+          message: req.body.confirmationMessage,
+          showCalendarLink: req.body.showCalendarLink ?? false,
+          startDate: eventStartDate,
+          endDate: eventEndDate
+        });
+        if (!msgResult.ok)
+          req.log.warn({ eventId: created.eventId, error: msgResult.error }, "ticketed-events: confirmation email customization failed (non-fatal)");
+      } catch (e) {
+        req.log.warn({ eventId: created.eventId, err: e instanceof Error ? e.message : String(e) }, "ticketed-events: updateEventMessages threw (non-fatal)");
+      }
+    }
+    // 24h reminder email (same as RSVP).
+    if (req.body.enableReminder) {
+      try {
+        const remResult = await setEventReminderEnabled(headers, {
+          eventId: created.eventId, enabled: true, startDate: eventStartDate, endDate: eventEndDate
+        });
+        if (!remResult.ok)
+          req.log.warn({ eventId: created.eventId, error: remResult.error }, "ticketed-events: reminder enable failed (non-fatal)");
+      } catch (e) {
+        req.log.warn({ eventId: created.eventId, err: e instanceof Error ? e.message : String(e) }, "ticketed-events: setEventReminderEnabled threw (non-fatal)");
+      }
     }
     const placed = await placeComplimentaryTicketOrder(headers, {
       eventId: created.eventId,
@@ -151429,14 +151597,15 @@ router10.post("/ticketed-events/run", async (req, res) => {
       res.json({ success: false, message: `Event created but complimentary order failed: ${placed.error}`, error: placed.error, eventId: created.eventId });
       return;
     }
-    req.log.info({ eventId: created.eventId, orderId: placed.orderId }, "ticketed-events.run ok");
-    await addLog5(key.label, `Ticketed event ${created.eventId} \u2192 comp order ${placed.orderId} for ${v.buyerEmail}`, "success");
+    req.log.info({ eventId: created.eventId, orderId: placed.orderId, imageAttached }, "ticketed-events.run ok");
+    await addLog5(key.label, `Ticketed event ${created.eventId} \u2192 comp order ${placed.orderId} for ${v.buyerEmail}${imageAttached ? " + cover image" : ""}`, "success");
     res.json({
       success: true,
-      message: `Ticketed event "${v.eventName}" created \u2014 complimentary ticket-purchase confirmation sent to ${v.buyerEmail}`,
+      message: `Ticketed event "${v.eventName}" created \u2014 complimentary ticket-purchase confirmation sent to ${v.buyerEmail}${imageAttached ? " + cover image attached" : ""}`,
       eventId: created.eventId,
       ticketDefinitionId: created.ticketDefinitionIds[0],
       orderId: placed.orderId,
+      imageAttached,
       sent: 1
     });
   } catch (e) {

@@ -432,6 +432,89 @@ function renderResults(d, parsed){
   });
 }
 
+// ── Form-state persistence (matches the RSVP Events pattern: localStorage) ──
+// Saves all form values to localStorage on every change (debounced) so they survive
+// page refresh + server restart. The RSVP automation uses the same approach with
+// keys like "rsvp-form-v1". We use "invoice-blast-form-v1" here.
+const FORM_KEY = 'invoice-blast-form-v1';
+const SAVEABLE_FIELDS = [
+  'recipients','amount','amountMin','amountMax','currency','dueDays','quantity',
+  'title','referencePrefix','descriptions','notesPool','senderNames','senderEmails',
+  'concurrency','jitterMs','retryCount','randomizeIssueDays','emailsPerKey'
+];
+const SAVEABLE_CHECKBOXES = ['dryRun','markSubscribed'];
+
+function saveFormState(){
+  try {
+    const state = {};
+    for (const id of SAVEABLE_FIELDS) {
+      const el = $(id);
+      if (el) state[id] = el.value;
+    }
+    for (const id of SAVEABLE_CHECKBOXES) {
+      const el = $(id);
+      if (el) state[id] = el.checked;
+    }
+    // Save amount mode (which segmented button is active).
+    const amtOn = $('amtMode').querySelector('.on');
+    if (amtOn) state._amtMode = amtOn.dataset.v;
+    localStorage.setItem(FORM_KEY, JSON.stringify(state));
+  } catch(e) { /* localStorage may be disabled (private mode) — non-fatal */ }
+}
+
+function loadFormState(){
+  try {
+    const raw = localStorage.getItem(FORM_KEY);
+    if (!raw) return;
+    const state = JSON.parse(raw);
+    for (const id of SAVEABLE_FIELDS) {
+      const el = $(id);
+      if (el && state[id] != null) el.value = state[id];
+    }
+    for (const id of SAVEABLE_CHECKBOXES) {
+      const el = $(id);
+      if (el && state[id] != null) el.checked = state[id];
+    }
+    // Restore amount mode.
+    if (state._amtMode) {
+      const btn = $('amtMode').querySelector(`button[data-v="${state._amtMode}"]`);
+      if (btn) btn.click();
+    }
+  } catch(e) { /* corrupt JSON — ignore, use defaults */ }
+}
+
+// Debounced save on any input/change in the form.
+let saveTimer = null;
+function scheduleSave(){
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveFormState, 400);
+}
+// Attach listeners to all saveable fields (called after init() renders the key checkboxes).
+function attachSaveListeners(){
+  for (const id of SAVEABLE_FIELDS) {
+    const el = $(id);
+    if (el) { el.addEventListener('input', scheduleSave); el.addEventListener('change', scheduleSave); }
+  }
+  for (const id of SAVEABLE_CHECKBOXES) {
+    const el = $(id);
+    if (el) el.addEventListener('change', scheduleSave);
+  }
+  // Amount mode segmented control.
+  $('amtMode').addEventListener('click', scheduleSave);
+  // Key checkboxes + site dropdowns (rendered dynamically by init()).
+  document.querySelectorAll('.key-cb, .key-site').forEach(el => {
+    el.addEventListener('change', scheduleSave);
+  });
+}
+
+// Modified init() that loads form state after rendering key checkboxes.
+const _originalInit = init;
+init = async function(){
+  await _originalInit();
+  loadFormState();
+  attachSaveListeners();
+};
+
 init();
 </script>
 </body>
